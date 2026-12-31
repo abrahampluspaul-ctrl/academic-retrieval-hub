@@ -1,4 +1,5 @@
 import { schema } from "./mcp_POST.schema";
+import { db } from "../helpers/db";
 
 export const flootPublic = true;
 export const flootPreviewPublic = true;
@@ -8,6 +9,7 @@ const tools = [
   { name: "search_papers", description: "Search biomedical literature in Europe PMC. Returns metadata and full-text availability indicators.", inputSchema: { type: "object", properties: { query: { type: "string", description: "Europe PMC query syntax, e.g. TITLE_ABS:(acute pancreatitis AND coronary)" }, pageSize: { type: "integer", minimum: 1, maximum: 100 } }, required: ["query"] } },
   { name: "resolve_identifiers", description: "Resolve up to 500 DOI, PMID or PMCID identifiers in a batch, deduplicate records and report open-access full-text locations when available.", inputSchema: { type: "object", properties: { identifiers: { type: "array", items: { type: "string", minLength: 3, maxLength: 250 }, minItems: 1, maxItems: 500 } }, required: ["identifiers"] } },
   { name: "fetch_fulltext", description: "Retrieve full text from Europe PMC when the article is openly available. Does not bypass publisher access controls.", inputSchema: { type: "object", properties: { pmcid: { type: "string", description: "PMCID such as PMC1234567" }, doi: { type: "string" }, pmid: { type: "string" } } } },
+  { name: "list_library", description: "List saved research-library records with optional title/identifier search.", inputSchema: { type: "object", properties: { query: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 100 }, offset: { type: "integer", minimum: 0 } } } },
 ];
 
 const json = (body: unknown, status = 200, origin = "*") => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": origin, "Access-Control-Allow-Headers": "authorization, content-type, mcp-protocol-version", "Access-Control-Allow-Methods": "POST, OPTIONS", "Cache-Control": "no-store" } });
@@ -21,15 +23,33 @@ async function epmc(url: string) {
 
 async function resolveOne(raw: string) {
   const id = raw.trim();
-  const doi = id.replace(/^https?:\\/\\/doi\\.org\\//i, "").replace(/^doi:/i, "");
-  const pmid = id.replace(/^PMID\\s*:\\s*/i, "");
-  const pmcid = id.replace(/^PMCID\\s*:\\s*/i, "");
-  const field = /^PMC\\d+$/i.test(pmcid) ? `EXT_ID:${pmcid}` : /^\\d+$/.test(pmid) && /^(PMID\\s*:|\\d+$)/i.test(id) ? `EXT_ID:${pmid}` : `DOI:${doi}`;
+  const doi = id.replace(/^https?:\/\/doi\.org\//i, "").replace(/^doi:/i, "");
+  const pmid = id.replace(/^PMID\s*:\s*/i, "");
+  const pmcid = id.replace(/^PMCID\s*:\s*/i, "");
+  const field = /^PMC\d+$/i.test(pmcid) ? `EXT_ID:${pmcid}` : /^\d+$/.test(pmid) && /^(PMID\s*:|\d+$)/i.test(id) ? `EXT_ID:${pmid}` : `DOI:${doi}`;
   const data: any = await epmc(`https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(field)}&format=json&pageSize=3&resultType=core`);
   const item = (data.resultList?.result ?? []).find((x: any) => !x.isPreprint) ?? data.resultList?.result?.[0];
   if (!item) return { input: id, found: false, status: "not_found" };
   const urls = (item.fullTextUrlList?.fullTextUrl ?? []).map((x: any) => ({ url: x.url, availability: x.availability, documentStyle: x.documentStyle }));
   return { input: id, found: true, title: item.title, authors: item.authorString, journal: item.journalTitle, year: item.pubYear, doi: item.doi, pmid: item.pmid, pmcid: item.pmcid, abstract: item.abstractText, isOpenAccess: item.isOpenAccess === "Y", fullTextUrls: urls, source: "Europe PMC" };
+}
+
+async function savePaper(record: any) {
+  if (!record?.found) return null;
+  const canonicalKey = record.doi ? `doi:${String(record.doi).toLowerCase()}` : record.pmid ? `pmid:${record.pmid}` : record.pmcid ? `pmcid:${String(record.pmcid).toUpperCase()}` : `title:${String(record.title ?? "").toLowerCase().slice(0, 180)}`;
+  const row = await db.insertInto("arhPapers").values({
+    canonicalKey, doi: record.doi ?? null, pmid: record.pmid ?? null, pmcid: record.pmcid ?? null,
+    title: record.title ?? "", authors: record.authors ?? null, journal: record.journal ?? null,
+    publicationYear: record.year && /^\\d{4}$/.test(String(record.year)) ? Number(record.year) : null,
+    abstract: record.abstract ?? null, source: "Europe PMC", isOpenAccess: !!record.isOpenAccess,
+    fullTextUrls: (record.fullTextUrls ?? []) as any, retrievalStatus: record.pmcid ? "open_fulltext_available" : "metadata_only",
+  }).onConflict((oc) => oc.column("canonicalKey").doUpdateSet({
+    title: record.title ?? "", authors: record.authors ?? null, journal: record.journal ?? null,
+    abstract: record.abstract ?? null, pmid: record.pmid ?? null, pmcid: record.pmcid ?? null,
+    isOpenAccess: !!record.isOpenAccess, fullTextUrls: (record.fullTextUrls ?? []) as any,
+    updatedAt: new Date(),
+  })).returning("id").executeTakeFirstOrThrow();
+  return String(row.id);
 }
 
 async function callTool(name: string, args: any) {
@@ -47,7 +67,25 @@ async function callTool(name: string, args: any) {
       const batch = await Promise.all(unique.slice(i, i + 5).map(async (id: string) => { try { return await resolveOne(id); } catch (e) { return { input: id, found: false, status: "lookup_error", error: String(e).slice(0, 250) }; } }));
       results.push(...batch);
     }
-    return { submitted: args.identifiers.length, unique: unique.length, resolved: results.filter(x => x.found).length, results };
+    const batch = await db.insertInto("arhBatches").values({ submittedCount: args.identifiers.length, uniqueCount: unique.length, resolvedCount: results.filter(x => x.found).length, failedCount: results.filter(x => !x.found).length, status: "completed", completedAt: new Date() }).returning("id").executeTakeFirstOrThrow();
+    for (const record of results) {
+      let paperId: string | null = null;
+      if (record.found) paperId = await savePaper(record);
+      await db.insertInto("arhBatchItems").values({ batchId: batch.id, inputIdentifier: record.input, paperId, status: record.found ? "resolved" : (record.status ?? "not_found"), error: record.error ?? null }).execute();
+    }
+    return { batchId: String(batch.id), submitted: args.identifiers.length, unique: unique.length, resolved: results.filter(x => x.found).length, results };
+  }
+  if (name === "list_library") {
+    const limit = Math.max(1, Math.min(100, Number(args.limit ?? 25)));
+    const offset = Math.max(0, Number(args.offset ?? 0));
+    let q = db.selectFrom("arhPapers").selectAll();
+    if (typeof args.query === "string" && args.query.trim()) {
+      const term = `%${args.query.trim().replace(/[%_]/g, "\\$&")}%`;
+      q = q.where((eb) => eb.or([eb("title", "ilike", term), eb("doi", "ilike", term), eb("pmid", "ilike", term), eb("pmcid", "ilike", term)]));
+    }
+    const rows = await q.orderBy("updatedAt", "desc").limit(limit).offset(offset).execute();
+    const countRow = await db.selectFrom("arhPapers").select((eb) => eb.fn.countAll().as("count")).executeTakeFirst();
+    return { total: Number(countRow?.count ?? 0), items: rows };
   }
   if (name === "fetch_fulltext") {
     const key = args.pmcid || args.pmid || args.doi;
